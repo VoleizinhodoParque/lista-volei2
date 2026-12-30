@@ -9,6 +9,10 @@ class User(db.Model):
     name = db.Column(db.String(80), nullable=False)
 
 class Registration(db.Model):
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'game_date', name='uq_registration_user_game_date'),
+    )
+
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     name = db.Column(db.String(80), nullable=False)

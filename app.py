@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, time
 from zoneinfo import ZoneInfo
 import os
 from dotenv import load_dotenv
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from models import db, User, Registration
 
@@ -43,6 +45,9 @@ limiter = Limiter(get_remote_address, app=app, default_limits=[])
 
 # Timezone configuration
 BR_TIMEZONE = ZoneInfo('America/Sao_Paulo')
+
+# Separa os locks das listas de outros advisory locks no mesmo banco
+GAME_LOCK_NAMESPACE = 2202
 
 def init_db():
     with app.app_context():
@@ -109,6 +114,18 @@ def is_list_open(game_date):
    close_time = datetime.combine(game_date, time(21, 0), tzinfo=BR_TIMEZONE)
    
    return open_time <= now <= close_time
+
+def lock_game_date(game_date):
+    """Garante uma alteração por vez na lista da data, até o commit ou rollback.
+
+    Chame antes de ler as inscrições. Bloquear as linhas não basta: isso não
+    impede novas inscrições. Fora do Postgres (SQLite local) não faz nada.
+    """
+    if db.session.get_bind().dialect.name != 'postgresql':
+        return
+    db.session.execute(
+        select(func.pg_advisory_xact_lock(GAME_LOCK_NAMESPACE, game_date.toordinal()))
+    )
 
 @app.route('/')
 def index():
@@ -223,12 +240,8 @@ def register():
         return redirect(url_for('index'))
 
     try:
-        # Lock existing registrations for this date so concurrent sign-ups
-        # (including double submits from the same user) can't read the same
-        # counts and collide on the same position or duplicate a signup.
-        regs_for_date = Registration.query.filter_by(
-            game_date=game_date
-        ).with_for_update().all()
+        lock_game_date(game_date)
+        regs_for_date = Registration.query.filter_by(game_date=game_date).all()
 
         if any(r.user_id == session['user_id'] for r in regs_for_date):
             flash('Você já está inscrito para este dia')
@@ -259,6 +272,16 @@ def register():
         db.session.add(new_reg)
         db.session.commit()
         flash('Inscrição realizada com sucesso!')
+    except IntegrityError as e:
+        db.session.rollback()
+        # Só é duplicata se a inscrição existir; pode ser outra restrição
+        if Registration.query.filter_by(
+            user_id=session['user_id'], game_date=game_date
+        ).first():
+            flash('Você já está inscrito para este dia')
+        else:
+            flash('Ocorreu um erro ao realizar a inscrição. Tente novamente.')
+            print(f"Error registering: {str(e)}")
     except Exception as e:
         db.session.rollback()
         flash('Ocorreu um erro ao realizar a inscrição. Tente novamente.')
@@ -284,12 +307,8 @@ def cancel():
         return redirect(url_for('index'))
 
     try:
-        # Lock all registrations for this date up front so a concurrent
-        # register/cancel on the same date can't interleave with the
-        # position shifting below.
-        regs_for_date = Registration.query.filter_by(
-            game_date=game_date
-        ).with_for_update().all()
+        lock_game_date(game_date)
+        regs_for_date = Registration.query.filter_by(game_date=game_date).all()
 
         registration = next(
             (r for r in regs_for_date if r.user_id == session['user_id']), None
